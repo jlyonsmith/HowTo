@@ -1,5 +1,5 @@
 
-The `unattended-upgrades` package installs security upgrades on a daily basis and you can configure what packages to upgrade or not upgrade.
+The `unattended-upgrades` package installs security and other critical upgrades on a daily basis. You can configure what packages to upgrade or not upgrade.
 ## Installation
 
 ```bash
