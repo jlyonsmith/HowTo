@@ -174,7 +174,7 @@ Check with `systemctl --user list-timers`.
 
 ## Debugging
 
-To read Restic environment into the local shell for testing:
+To read Restic environment into the local shell for testing in `bash`:
 
 ```bash
 set -a
@@ -182,10 +182,26 @@ set -a
 set +a
 ```
 
+and in `fish`:
+
+```fish
+function envsource
+    for line in (cat $argv | grep -v '^#' | grep -v '^\s*$')
+        set item (string split -m 1 '=' $line)
+        set -gx $item[1] $item[2]
+    end
+end
+```
+
+then:
+
+```fish
+envsource .env
+```
+
 ## Configuring for System Backups
 
-Systems backups will run as `root` and follow the exact same steps as above, only you don't need to add `--user` to the `systemctl` commands,  `.timer` files will go in the `/etc/systemd/system/` directory, and configuration files will go under `/root` or wherever the `root` users home directory is.
-
+Systems backups will run as `root` and follow the exact same steps as above, only you don't need to add `--user` to the `systemctl` commands,  `.timer` and `.service` files will go in the `/etc/systemd/system/` directory, and configuration files will go under `/root` or wherever the `root` users home directory is.
 ## References
 
 - [Restic Documentation](https://restic.readthedocs.io/en/stable/index.html)
