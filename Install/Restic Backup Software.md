@@ -202,6 +202,43 @@ envsource .env
 ## Configuring for System Backups
 
 Systems backups will run as `root` and follow the exact same steps as above, only you don't need to add `--user` to the `systemctl` commands,  `.timer` and `.service` files will go in the `/etc/systemd/system/` directory, and configuration files will go under `/root` or wherever the `root` users home directory is.
+
+## PostgreSQL Backup
+
+### Recommended Approach: Stream Directly to Restic
+
+Restic can read directly from standard input, allowing you to stream your database dump straight to S3 without writing a temporary file to your local disk.
+
+Using the `--stdin-from-command` flag is the safest method because restic checks the exit code of `pg_dump`. If the dump fails, Restic will abort rather than saving an empty or broken snapshot: 
+
+```bash
+export RESTIC_REPOSITORY="s3:https://amazonaws.com"
+export RESTIC_PASSWORD="your-encryption-password"
+export AWS_ACCESS_KEY_ID="your-access-key"
+export AWS_SECRET_ACCESS_KEY="your-secret-key"
+
+restic backup \
+  --stdin-from-command \
+  --stdin-filename=postgres_backup.sql \
+  -- pg_dump -U postgres your_database_name
+```
+
+> If you want to back up all databases and roles at once, replace `pg_dump -U postgres your_database_name` with `pg_dumpall -U postgres`
+
+### Alternative: Dump to Disk First (For Large Databases)
+
+If you have a large database, plain-text SQL dumps streamed via `stdin` can be slow to restore. In that case, dump to a local staging directory using PostgreSQL's custom (`-Fc`) or directory format—which supports compression and parallel restores—and then back up that file with restic before deleting it locally: 
+
+```bash
+pg_dump -U postgres -Fc your_database_name -f /tmp/db.dump
+restic backup /tmp/db.dump --tag postgresql
+rm -f /tmp/db.dump
+```
+
+### Key Best Practices
+
+- **Do not pre-compress:** If you use `pg_dump` with compression enabled, it changes the binary output significantly between runs, which breaks restic's deduplication. Leave compression off in `pg_dump` (`-Z 0`) and let restic handle compression and deduplication natively.
+- **Automate retention:** Restic keeps snapshots forever unless told otherwise. Pair your backup script with a cleanup command, e.g., `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune`. 
 ## References
 
 - [Restic Documentation](https://restic.readthedocs.io/en/stable/index.html)
