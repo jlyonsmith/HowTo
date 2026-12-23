@@ -115,7 +115,7 @@ Host some-host
   IdentityFile ~/.ssh/id_rsa
 ```
 
-Your bastions should be maximally hardened against SSH attacks.  The private machines should only be allowed SSH access via the private network.
+Your bastions should be maximally hardened against SSH attacks.  Machines behind the bastion should only be allowed SSH access via the private network, not the public Internet.
 
 ## Audit your Bastion
 
