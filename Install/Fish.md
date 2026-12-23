@@ -75,6 +75,15 @@ truncation_length = 8
 truncation_symbol = ".../"
 ```
 
+On Ubuntu/Debian you can show a reboot icon like so:
+
+```toml
+[custom.reboot]
+symbol = "👢 "
+when = "test -e /var/run/reboot-required"
+shell = "fish"
+format = "$symbol"
+```
 ## macOS Configuration
 
 There is no separate interactive vs. non-interactive configuration as with `bash`. Just use the `is-interactive` built-in to check if the shell is being used interactively.
