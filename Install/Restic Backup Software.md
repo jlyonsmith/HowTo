@@ -4,6 +4,25 @@ Restic is a free, modern and easy to use Linux backup tool.  Use as an alternati
 ```sh
 apt install restic
 ```
+
+> [!warning] Distro packages can be old
+> Ubuntu 24.04 ships restic 0.16.4, which lacks `--stdin-from-command` (needed for the [[#PostgreSQL Backup]] approach below; added in 0.17.0).  Ubuntu's package also disables `restic self-update`.  If you need a newer version, install the official binary instead.
+
+To install the official binary (check [releases](https://github.com/restic/restic/releases) for the latest version):
+
+```bash
+V=0.20.0
+cd $(mktemp -d)
+curl -fsSLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_amd64.bz2
+curl -fsSLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
+grep " restic_${V}_linux_amd64.bz2\$" SHA256SUMS | sha256sum -c -
+bunzip2 restic_${V}_linux_amd64.bz2
+sudo apt remove -y restic   # avoid two versions on the PATH
+sudo install -m 755 -o root -g root restic_${V}_linux_amd64 /usr/local/bin/restic
+restic version
+```
+
+Upgrade later with `sudo restic self-update`.
 ## Configuration
 
 ### S3 Bucket
@@ -61,13 +80,15 @@ RETENTION_DAYS=7
 RETENTION_WEEKS=4
 RETENTION_MONTHS=6
 RETENTION_YEARS=3
-AWS_ACCESS_KEY=...
+AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 RESTIC_REPOSITORY=s3:s3.us-west-2.amazonaws.com/your-backup-bucket
 RESTIC_PASSWORD=...
 ```
 
-Generate a `RESTIC_PASSWORD` with your favorite password generator and paste in the AWS access key information, and the correct bucket name for `your-backup-bucket`.
+Generate a `RESTIC_PASSWORD` with your favorite password generator (e.g. `openssl rand -base64 33`) and paste in the AWS access key information, and the correct region and bucket name for `your-backup-bucket`.  Note the variable must be `AWS_ACCESS_KEY_ID` (not `AWS_ACCESS_KEY`) or restic won't find it.  Make the file readable only by its owner with `chmod 600`.
+
+> [!important] Save the `RESTIC_PASSWORD` in a password manager.  Without it the backups cannot be restored.
 
 ### Initialize the Repo on S3
 
@@ -115,7 +136,7 @@ Type=oneshot
 ExecStart=restic backup --verbose --one-file-system --tag systemd.timer --files-from /home/git/.config/files-to-backup
 ExecStartPost=restic forget --verbose --tag systemd.timer --group-by "paths,tags" --keep-daily $RETENTION_DAYS --keep-weekly $RETENTION_WEEKS --keep-monthly $RETENTION_MONTHS --keep-yearly $RETENTION_YEARS
 WorkingDirectory=/home/git
-EnvironmentFile=/home/git/.config/restic-environment
+EnvironmentFile=/home/git/.config/restic-backup.conf
 ```
 
  Test with `systemctl --user daemon-reload` then `systemctl --user start restic-backup.service`.  If a problem is reported set `StandardOutput=file:/home/git/restic-backup.out` and `StandardError=file:/home/git/restic-backup.err` and see what the output and errors are.  You can also try `ExecStart=/bin/bash -c 'env'` to see what the environment is set too.
@@ -149,7 +170,7 @@ Description=Restic backup service (data pruning)
 [Service]
 Type=oneshot
 ExecStart=restic prune
-EnvironmentFile=/home/git/.config/restic-environment
+EnvironmentFile=/home/git/.config/restic-backup.conf
 ```
 
 Again, `deaemon-reload` and `start`, then debug if needed.
@@ -203,27 +224,80 @@ envsource .env
 
 Systems backups will run as `root` and follow the exact same steps as above, only you don't need to add `--user` to the `systemctl` commands,  `.timer` and `.service` files will go in the `/etc/systemd/system/` directory, and configuration files will go under `/root` or wherever the `root` users home directory is.
 
+System services run without `$HOME` set, so restic fails with `unable to locate cache directory: neither $XDG_CACHE_HOME nor $HOME are defined`.  Add these lines to the `[Service]` section of **both** the backup and prune services so systemd creates and manages `/var/cache/restic`:
+
+```conf
+CacheDirectory=restic
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+```
+
+Also add `Wants=network-online.target` and `After=network-online.target` to the `[Unit]` section so the job doesn't start before the network is up.
+
+To run a specific time of day instead of midnight, use e.g. `OnCalendar=*-*-* 02:00:00` in the timer (system local time).  Validate unit files with `systemd-analyze verify /etc/systemd/system/restic-*`.
+
+When running restic by hand as `root`, also `export RESTIC_CACHE_DIR=/var/cache/restic` so you share the service's cache.
+
 ## PostgreSQL Backup
 
 ### Recommended Approach: Stream Directly to Restic
 
 Restic can read directly from standard input, allowing you to stream your database dump straight to S3 without writing a temporary file to your local disk.
 
-Using the `--stdin-from-command` flag is the safest method because restic checks the exit code of `pg_dump`. If the dump fails, Restic will abort rather than saving an empty or broken snapshot: 
+Using the `--stdin-from-command` flag is the safest method because restic checks the exit code of `pg_dump`. If the dump fails, Restic will abort rather than saving an empty or broken snapshot.  This flag requires **restic 0.17.0 or later** (see [[#Installation]]).
+
+#### Create a Read-Only Backup Role
+
+Rather than running `pg_dump` as the `postgres` superuser, create a login role with only the built-in `pg_read_all_data` role (PostgreSQL 14+).  Name it after the OS user that runs the backup (`root` for system backups) and the default `local all all peer` line in `pg_hba.conf` lets it connect over the Unix socket with no password:
 
 ```bash
-export RESTIC_REPOSITORY="s3:https://amazonaws.com"
-export RESTIC_PASSWORD="your-encryption-password"
-export AWS_ACCESS_KEY_ID="your-access-key"
-export AWS_SECRET_ACCESS_KEY="your-secret-key"
-
-restic backup \
-  --stdin-from-command \
-  --stdin-filename=postgres_backup.sql \
-  -- pg_dump -U postgres your_database_name
+sudo -u postgres psql -c "CREATE ROLE root LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE IN ROLE pg_read_all_data;"
 ```
 
-> If you want to back up all databases and roles at once, replace `pg_dump -U postgres your_database_name` with `pg_dumpall -U postgres`
+If a database has had `CONNECT` revoked from `PUBLIC` you'll get `User does not have CONNECT privilege`; grant it explicitly:
+
+```bash
+sudo -u postgres psql -c "GRANT CONNECT ON DATABASE your_database_name TO root;"
+```
+
+Test with `sudo pg_dump -d your_database_name | head`.
+
+> [!note] `pg_read_all_data` does not cover large objects or tables with row-level security.  Check with `SELECT count(*) FROM pg_largeobject_metadata;` and `SELECT relname FROM pg_class WHERE relrowsecurity;` in each database.  If either returns results, dump as `postgres` instead (e.g. `runuser -u postgres -- pg_dump ...`).
+
+#### Back Up Each Database
+
+Give each database its own `--stdin-filename` so snapshots can share one repository and still be told apart, and tag them so `restic forget` can apply retention per database:
+
+```bash
+restic backup --tag postgres --tag your_database_name \
+  --stdin-from-command \
+  --stdin-filename=your_database_name.sql \
+  -- pg_dump --dbname=your_database_name
+```
+
+Also back up roles and other cluster-wide objects, since restoring a database needs its owner roles to exist first.  `--no-role-passwords` makes this work for a non-superuser:
+
+```bash
+restic backup --tag postgres --tag globals \
+  --stdin-from-command \
+  --stdin-filename=pg-globals.sql \
+  -- pg_dumpall --globals-only --no-role-passwords
+```
+
+For a system service, use one `ExecStart=` line per command (`Type=oneshot` runs them in order and stops at the first failure), followed by:
+
+```conf
+ExecStartPost=restic forget --verbose --tag postgres --group-by host,paths --keep-daily $RETENTION_DAYS --keep-weekly $RETENTION_WEEKS --keep-monthly $RETENTION_MONTHS --keep-yearly $RETENTION_YEARS
+```
+
+> If you want to back up all databases and roles in one file, use `pg_dumpall` instead, but this needs superuser access and you can't restore a single database from it as easily.
+
+#### Restore a Database
+
+```bash
+sudo bash -c 'set -a; . /root/.config/restic-backup.conf; set +a; export RESTIC_CACHE_DIR=/var/cache/restic; restic dump latest /your_database_name.sql --tag your_database_name' > your_database_name.sql
+```
+
+Restore `pg-globals.sql` first if the roles don't exist, then create the database with the right owner and load the dump with `psql -d your_database_name -f your_database_name.sql`.
 
 ### Alternative: Dump to Disk First (For Large Databases)
 
