@@ -99,6 +99,7 @@ token? ...(y/n) y
 By default, a new token is generated every 30 seconds by the mobile app. ... (y/n) n
 If the computer that you are logging into isn't hardened against brute-force
 login attempts, ... (y/n) n
+Do you want to enable rate limiting (y/n)? n
 ```
 
 Have the user save the key, verification code and emergency codes in their password vault.
