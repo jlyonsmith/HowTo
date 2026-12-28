@@ -1,174 +1,270 @@
+# Install Vikunja
+
 ## Summary
 
-Vikunja is a free task and project management system. 
-## Setup
+[Vikunja](https://vikunja.io) is a free task and project management system. It ships as one Go binary with both the API and the web frontend. These steps run it on an Ubuntu 26.04 LXC container on `gs-2`, as the `vikunja` user. Its database is on the separate `postgres` container, with ParadeDB full text search that ignores accents. Caddy on `proxy-1` publishes it at https://todo.escapegallery.net. It includes an MCP server for AI assistants.
 
-To deploy a **Vikunja** instance using a bare-metal/virtual machine installation with **PostgreSQL** (and no Docker), you must configure a dedicated system user, set up the PostgreSQL database, structure the application environment, and manage the execution using a `systemd` service. [1](https://ramnode.com/guides/vikunja), [2](https://blog.stackademic.com/self-hosting-vikunja-board-project-on-a-raspberry-pi-the-right-way-192fd93d39b5)
+| Piece      | Where                                                        |
+| ---------- | ------------------------------------------------------------ |
+| Vikunja    | `vikunja.hel1.mozayik.net:3456`, config `/etc/vikunja/config.yml`, data `/var/lib/vikunja` |
+| PostgreSQL | `postgres.hel1.mozayik.net:5432`, database and role `vikunja` |
+| Proxy      | Caddy on `proxy-1`, `/etc/caddy/Caddyfile`                   |
+| MCP        | `https://todo.escapegallery.net/api/v2/mcp`                  |
 
-Because Vikunja ships as a single compiled Go binary containing both the frontend and backend, the process is direct and highly efficient. [1](https://vikunja.io/changelog/whats-new-in-vikunja-0.23.0/), [2](https://ramnode.com/guides/vikunja), [3](https://community.vikunja.io/t/install-on-normal-hosting-environment-possible/3360)
+## Step 1: Create the Containers
 
-### Step 1: Provision the PostgreSQL Database
+Create both containers with `ct-create.fish` in `~/projects/scripts/proxmox` on `gs-2`. It also installs the Starfish agent.
 
-Log into your existing PostgreSQL server or local instance to create a dedicated user and database database. [1](https://community.vikunja.io/t/db-migration-failed-when-setting-up-in-a-container-on-an-aws-ec2-instance-with-aws-rds-postgres-db/4303)
-
-```bash
-# Access the PostgreSQL interactive terminal as the superuser
-sudo -u postgres psql
+```sh
+sudo ./ct-create.fish -g <host-group> ubuntu-26.04   # hostname: postgres
+sudo ./ct-create.fish -g <host-group> ubuntu-26.04   # hostname: vikunja
 ```
 
-Execute the following SQL commands to build the backend layer:
+> Each hostname must be unique. If an old container with the same name still has a DHCP lease, `vikunja.hel1.mozayik.net` keeps resolving to it. Check it with `getent hosts vikunja.hel1.mozayik.net` on `gs-2`.
 
-```sql
--- Create a dedicated user for the application
-CREATE USER vikunja WITH PASSWORD 'YourSecurePasswordHere';
+## Step 2: Set Up PostgreSQL
 
--- Create the application database
-CREATE DATABASE vikunja_db OWNER vikunja;
+On `postgres`, install PostgreSQL and ParadeDB `pg_search` as described in [[PostgreSQL]]. That covers remote access from the private network and `shared_preload_libraries = 'pg_search'`. Then create the role, the database and the extensions. Vikunja detects `pg_search` and `unaccent` when it starts.
 
--- Grant all privileges on the database to the user
-GRANT ALL PRIVILEGES ON DATABASE vikunja_db TO vikunja;
-
--- Exit the prompt
-\q
+```sh
+sudo -u postgres createuser --pwprompt vikunja
+sudo -u postgres createdb -O vikunja vikunja
+sudo -u postgres psql -d vikunja -c 'CREATE EXTENSION IF NOT EXISTS pg_search; CREATE EXTENSION IF NOT EXISTS unaccent;'
 ```
 
-### Step 2: Establish the System User and Directory Structure
+The extensions must be created by the superuser, so do it here; the `vikunja` role cannot.
 
-Vikunja should never run as root. Set up an unprivileged system user (`vikunja`) and create the necessary directories for binary files, configurations, and user attachments. [1](https://community.vikunja.io/t/install-vikunja-from-binary-on-ubuntu-server/4353), [2](https://blog.stackademic.com/self-hosting-vikunja-board-project-on-a-raspberry-pi-the-right-way-192fd93d39b5), [3](https://vikunja.io/docs/systemd-hardening/), [4](https://webnestify.cloud/insights/open-source-solutions/vikunja-self-hosted-task-management/)
+## Step 3: Install the Package
 
-```bash
-# Create a system user without a home directory or shell access
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin vikunja
+On `vikunja`, install the `.deb` from the [download page](https://dl.vikunja.io/vikunja/). For amd64 it is named `x86_64`:
 
-# Build application, configuration, and file storage directories
-sudo mkdir -p /opt/vikunja
-sudo mkdir -p /etc/vikunja
-sudo mkdir -p /var/lib/vikunja/files
+```sh
+VERSION=v2.9.1
+curl -fsSLO https://dl.vikunja.io/vikunja/$VERSION/vikunja-$VERSION-x86_64.deb
+sudo apt install -y ./vikunja-$VERSION-x86_64.deb
+rm vikunja-$VERSION-x86_64.deb
 ```
 
-### Step 3: Fetch and Install the Vikunja Binary
+The package installs:
 
-Download the latest pre-compiled architecture binary directly from the official repository. [1](https://blog.stackademic.com/self-hosting-vikunja-board-project-on-a-raspberry-pi-the-right-way-192fd93d39b5)
+- the binary as `/usr/local/bin/vikunja`
+- a hardened `vikunja.service` unit, enabled but not started
+- `/etc/vikunja/config.yml`, which is the full commented sample with a generated `service.secret`
 
-```bash
-# Download the binary (Adjust URL matching your CPU architecture if needed)
-curl -L -o vikunja https://vikunja.io
+> The package unit runs Vikunja as root in `/opt/vikunja`. Step 5 changes that.
 
-# Move the binary to the execution folder and make it executable
-sudo mv vikunja /opt/vikunja/
-sudo chmod +x /opt/vikunja/vikunja
+## Step 4: Configure
+
+Keep the sample for reference and write a short config. Copy the generated secret into it: the secret signs login tokens, and it must stay the same across restarts.
+
+```sh
+cd /etc/vikunja
+sudo cp -p config.yml config.yml.sample
+sudo grep '^  secret:' config.yml.sample
+sudo nano config.yml
 ```
-
-### Step 4: Configure the `config.yml` File
-
-Create a new configuration file inside `/etc/vikunja/config.yml`: [1](https://community.vikunja.io/t/install-vikunja-from-binary-on-ubuntu-server/4353), [2](https://vikunja.io/docs/installing/)
-
-```bash
-sudo nano /etc/vikunja/config.yml
-```
-
-Paste the following configurations into the file, modifying the `publicurl` and database credentials to align with your infrastructure: [1](https://community.vikunja.io/t/db-conversion-sqlite-to-postgresql/3421), [2](https://community.vikunja.io/t/db-migration-failed-when-setting-up-in-a-container-on-an-aws-ec2-instance-with-aws-rds-postgres-db/4303)
 
 ```yaml
+# Vikunja configuration.  Every option, with its default, is described in
+# config.yml.sample beside this file and at https://vikunja.io/docs/config-options
 service:
-  # The external URL where users will access your UI (Crucial for CORS validation)
-  publicurl: "https://example.com"
-  # Points where relative data assets should resolve
-  rootpath: "/var/lib/vikunja/"
+  secret: "<the secret from config.yml.sample>"
+  interface: ":3456"
+  publicurl: "https://todo.escapegallery.net"
+  rootpath: "/var/lib/vikunja"
+  # Accounts are created with: vikunja user create
+  enableregistration: false
+  # Caddy on proxy-1 forwards the client address in X-Forwarded-For
+  ipextractionmethod: "xff"
+  trustedproxies: "10.10.0.0/16,fc00::/64"
 
 database:
-  # Set database driver to postgres
   type: "postgres"
-  host: "localhost:5432"
+  host: "postgres.hel1.mozayik.net"
   user: "vikunja"
-  password: "YourSecurePasswordHere"
-  database: "vikunja_db"
-  # Optional: set to "require" or "verify-full" if utilizing remote SSL database connections
-  sslmode: "disable" 
+  password: "<the vikunja role's password>"
+  database: "vikunja"
+  sslmode: "require"
 
 files:
-  # Absolute directory path where user task uploads/attachments live
   basepath: "/var/lib/vikunja/files"
 
 log:
-  enabled: true
-  standard: stdout
-  level: INFO
+  standard: "stdout"
+  level: "INFO"
 ```
 
-Fix Permissions across Directories
+The config holds the database password, so only the `vikunja` user may read it. The user is created in Step 5, so set the permissions after that step.
 
-Assign the ownership of configurations and runtime file trees to the system user: [1](https://blog.stackademic.com/self-hosting-vikunja-board-project-on-a-raspberry-pi-the-right-way-192fd93d39b5)
+Email is not configured, so there are no password reset or reminder emails. To add it, see `mailer:` in `config.yml.sample`.
 
-```bash
-sudo chown -R vikunja:vikunja /etc/vikunja
-sudo chown -R vikunja:vikunja /opt/vikunja
-sudo chown -R vikunja:vikunja /var/lib/vikunja
-```
+## Step 5: Run as an Unprivileged User
 
-### Step 5: Implement a `systemd` Service
+Create the user and add a systemd drop-in that runs the service as it, with its data in `/var/lib/vikunja`:
 
-To automate application lifecycle management and execute migrations safely during machine restarts, create a service definition file: [1](https://vikunja.io/docs/systemd-hardening/)
-
-```bash
-sudo nano /etc/systemd/system/vikunja.service
-```
-
-Insert the configuration below:
-
-```toml
+```sh
+sudo useradd --system --home-dir /var/lib/vikunja --no-create-home --shell /usr/sbin/nologin vikunja
+sudo chown root:vikunja /etc/vikunja/config.yml
+sudo chmod 640 /etc/vikunja/config.yml
+sudo mkdir -p /etc/systemd/system/vikunja.service.d
+sudo tee /etc/systemd/system/vikunja.service.d/local.conf <<'EOF'
+# Run as an unprivileged user with its data in /var/lib/vikunja
 [Unit]
-Description=Vikunja Task Management Instance
-After=network.target postgresql.service
-Wants=postgresql.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 User=vikunja
 Group=vikunja
+StateDirectory=vikunja vikunja/files
+StateDirectoryMode=0750
 WorkingDirectory=/var/lib/vikunja
-ExecStart=/opt/vikunja/vikunja
-Restart=always
-RestartSec=5
-Environment=TAGS=bindata
-
-# Basic Systemd Security Hardening
-ProtectSystem=full
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Reload the system control unit, enable the daemon, and run the service: [1](https://vikunja.io/docs/plugins/)
-
-```bash
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+EOF
 sudo systemctl daemon-reload
-sudo systemctl enable vikunja
-sudo systemctl start vikunja
+sudo systemctl restart vikunja
 ```
 
-Use code with caution.
+Vikunja runs its database migrations on the first start. Check the log:
 
-Verify that the process started without issue:
-
-```bash
-sudo systemctl status vikunja
+```sh
+journalctl -u vikunja -n 30 --no-pager
 ```
 
-> Note: Upon the very first initialization, Vikunja automatically queries PostgreSQL and runs database tables setup/migrations._ [1](https://vikunja.io/docs/docker-walkthrough/), [2](https://community.vikunja.io/t/docker-self-hosted-migration-failed-lookup-db-no-such-host-unable-to-find-the-ip-address-for-the-container-vikunja/3165), [3](https://lab.uberspace.de/guide_vikunja/)
+It should show `unaccent extension detected, search is accent-insensitive` and `HTTP server listening on :3456`. Then run the built-in checks, which cover the config, the database, ParadeDB and the files directory:
 
-### Step 6: Create Your Primary Administrator Account
-
-Because open registrations might be undesirable or disabled initially, manually provision your master application account utilizing Vikunja's command-line binary interface: [1](https://ramnode.com/guides/vikunja), [2](https://webnestify.cloud/insights/open-source-solutions/vikunja-self-hosted-task-management/)
-
-```bash
-sudo -u vikunja /opt/vikunja/vikunja user create --username admin --email admin@example.com --password YourSuperSecretPassword
+```sh
+cd /var/lib/vikunja && sudo -u vikunja vikunja doctor
 ```
 
-Use code with caution.
+## Step 6: Accent-Insensitive Full Text Search
 
-### Step 7: Handle Traffic Routing (Reverse Proxy)
+With `pg_search` installed, Vikunja uses ParadeDB BM25 search with fuzzy matching (see [ParadeDB](https://vikunja.io/docs/paradedb/)). It creates the indexes itself the first time it starts. Those indexes do not fold accents, though: `cafe` finds `Café` only because the fuzzy match allows one edit, and `resume` does not find `Résumé`. `unaccent` covers only the search that runs when ParadeDB is not installed.
 
-Vikunja binds internally to port `3456`. To securely present it to clients externally over SSL/TLS, pass traffic through an edge router like **Caddy**
+The fix is to rebuild Vikunja's four indexes with the same definitions plus ParadeDB's `ascii_folding`. Vikunja only runs `CREATE INDEX IF NOT EXISTS`, so it keeps them. Searches use the index's tokenizer for the query as well, so `résumé`, `resume` and `RESUME` all match. Words shorter than three letters are matched by a regex instead, and those still depend on accents.
 
+On `postgres`, save this as `/root/vikunja-paradedb-ascii-folding.sql`. The definitions are taken from `CreateParadeDBIndexes` in Vikunja's `pkg/db/db.go` (v2.9.1):
 
+```sql
+-- Rebuild the bm25 indexes Vikunja creates (pkg/db/db.go, CreateParadeDBIndexes,
+-- v2.9.1) with ASCII folding, so "resume" also finds "Résumé".  Vikunja only
+-- runs CREATE INDEX IF NOT EXISTS, so it keeps these.  Run again after a
+-- Vikunja upgrade changes its index definitions.
+--   sudo -u postgres psql -d vikunja < /root/vikunja-paradedb-ascii-folding.sql
+BEGIN;
+DROP INDEX IF EXISTS idx_tasks_paradedb, idx_projects_paradedb,
+    idx_time_entries_paradedb, idx_labels_paradedb;
+
+CREATE INDEX idx_tasks_paradedb ON tasks USING bm25 (id, title, description, project_id, done)
+WITH (key_field='id',
+    text_fields='{
+        "title": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}},
+        "description": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}}
+    }',
+    numeric_fields='{"project_id": {"fast": true}}',
+    boolean_fields='{"done": {"fast": true}}');
+
+CREATE INDEX idx_projects_paradedb ON projects USING bm25 (id, title, description, identifier)
+WITH (key_field='id',
+    text_fields='{
+        "title": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}},
+        "description": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}},
+        "identifier": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}}
+    }');
+
+CREATE INDEX idx_time_entries_paradedb ON time_entries USING bm25 (id, comment)
+WITH (key_field='id',
+    text_fields='{
+        "comment": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}}
+    }');
+
+CREATE INDEX idx_labels_paradedb ON labels USING bm25 (id, title, description)
+WITH (key_field='id',
+    text_fields='{
+        "title": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}},
+        "description": {"fast": true, "record": "freq", "tokenizer": {"type": "default", "ascii_folding": true}}
+    }');
+COMMIT;
+```
+
+Run it after Vikunja has started once, so the tables exist:
+
+```sh
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d vikunja < /root/vikunja-paradedb-ascii-folding.sql
+```
+
+ParadeDB prints warnings that `USING bm25` and `text_fields` are its deprecated V1 syntax. That is expected: it is the syntax Vikunja uses. Read the script from standard input as shown; `psql -f` running as `postgres` cannot open a file in `/root`. To check the result, this should print 4:
+
+```sh
+sudo -u postgres psql -d vikunja -Atc "select count(*) from pg_indexes where indexname like 'idx_%_paradedb' and indexdef ~ 'ascii_folding'"
+```
+
+> After upgrading Vikunja, compare `CreateParadeDBIndexes` in the new release with the script. If the definitions changed, update the script and run it again.
+
+## Step 7: Create the First Account
+
+Registration is off, so create accounts from the command line, then change the password under Settings after logging in:
+
+```sh
+cd /var/lib/vikunja
+sudo -u vikunja vikunja user create -u <username> -e <email>
+```
+
+It prompts for the password if `-p` is not given.
+
+## Step 8: Publish Through Caddy
+
+Point the domain's A record at `proxy-1` (`95.216.238.184`). Then add a site to `/etc/caddy/Caddyfile` on `proxy-1`. `flush_interval -1` sends streamed responses straight through, which the MCP endpoint needs.
+
+```
+todo.escapegallery.net {
+	encode zstd gzip
+	# flush_interval -1 streams responses as they come, for the MCP endpoint
+	# at /api/v2/mcp (Streamable HTTP) and event streams
+	reverse_proxy vikunja.hel1.mozayik.net:3456 {
+		flush_interval -1
+	}
+}
+```
+
+```sh
+sudo cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-$(date +%Y%m%d)
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+Caddy gets the Let's Encrypt certificate when it reloads. Check it with `curl -s https://todo.escapegallery.net/api/v1/info`, which reports the version and the frontend URL.
+
+## Step 9: MCP Server
+
+The [MCP server](https://vikunja.io/help/mcp) is built into Vikunja (2.7.0 and later) at `/api/v2/mcp`, and it needs no configuration. Clients authenticate with an API token that has MCP access:
+
+1. In Vikunja, go to Settings → MCP and create a token. The presets are "Read only", "Typed tools read + write" (the default) and "Full access". Choose an expiry. The token is shown only once.
+2. Add it to Claude Code:
+
+    ```sh
+    claude mcp add --transport http --header 'Authorization: Bearer YOUR_TOKEN' vikunja 'https://todo.escapegallery.net/api/v2/mcp'
+    ```
+
+3. In a Claude Code session, run `/mcp` to check the connection.
+
+To revoke access, delete the token in Settings → MCP. A request without a valid token gets `401`.
+
+## Upgrading
+
+Download the new `.deb` and install it as in Step 3. The drop-in, the config and the data are kept. Then check Step 6.
+
+```sh
+sudo systemctl restart vikunja
+cd /var/lib/vikunja && sudo -u vikunja vikunja doctor
+```
+
+## References
+
+- [Vikunja: installing](https://vikunja.io/docs/installing/)
+- [Vikunja: config options](https://vikunja.io/docs/config-options)
+- [Vikunja: ParadeDB](https://vikunja.io/docs/paradedb/)
+- [Vikunja: MCP](https://vikunja.io/help/mcp)
+- [ParadeDB: ASCII folding](https://www.paradedb.com/docs/reference/token-filters/ascii-folding)
