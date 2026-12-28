@@ -29,7 +29,7 @@ Upgrade later with `sudo restic self-update`.
 
 First, configure an S3 bucket, create a backup user and get the access & secret access keys.
 
-1. Create the bucket, no versioning, ACL's or encryption needed
+1. Create a general purpose bucket, account regional, no versioning, ACL's or encryption needed
 2. Create a backup user and give them the inline policy below
 3. Add AWS credentials for the user and export them to a `.csv`
 
