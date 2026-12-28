@@ -291,6 +291,64 @@ ExecStartPost=restic forget --verbose --tag postgres --group-by host,paths --kee
 
 > If you want to back up all databases and roles in one file, use `pg_dumpall` instead, but this needs superuser access and you can't restore a single database from it as easily.
 
+#### Back Up Every Database Automatically
+
+On a server that holds many databases, a script saves adding an `ExecStart=` line for each one.  It backs up the roles, then finds every database that accepts connections and backs each one up as its own snapshot, so new databases are picked up with no changes.  If a dump fails it carries on with the rest and exits with an error at the end.  Save it as `/usr/local/sbin/restic-pg-backup` and `chmod 755` it:
+
+```bash
+#!/bin/bash
+# Back up PostgreSQL roles and every database to restic, one snapshot each.
+# Run as root by restic-backup.service, with the environment from
+# /root/.config/restic-backup.conf.  New databases are picked up automatically.
+set -uo pipefail
+
+failed=()
+
+restic backup --tag postgres --tag globals \
+  --stdin-from-command --stdin-filename=pg-globals.sql \
+  -- pg_dumpall --globals-only --no-role-passwords || failed+=(globals)
+
+mapfile -t databases < <(psql -d postgres -AtX -c \
+  "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1")
+[ ${#databases[@]} -gt 0 ] || { echo "No databases found" >&2; exit 1; }
+
+for db in "${databases[@]}"; do
+  restic backup --tag postgres --tag "$db" \
+    --stdin-from-command --stdin-filename="$db.sql" \
+    -- pg_dump --dbname="$db" || failed+=("$db")
+done
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "Backup failed for: ${failed[*]}" >&2
+  exit 1
+fi
+```
+
+New databases are reachable by the backup role, because `CONNECT` is granted to `PUBLIC` by default.  Check what the script will dump, without touching the repository, with `sudo -i` then `for db in $(psql -d postgres -AtX -c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"); do echo "$db: $(pg_dump -d $db | wc -c) bytes"; done`.
+
+Then `/etc/systemd/system/restic-backup.service` is:
+
+```conf
+[Unit]
+Description=Restic backup of PostgreSQL databases
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/restic-pg-backup
+ExecStartPost=restic forget --verbose --tag postgres --group-by host,paths --keep-daily $RETENTION_DAYS --keep-weekly $RETENTION_WEEKS --keep-monthly $RETENTION_MONTHS --keep-yearly $RETENTION_YEARS
+EnvironmentFile=/root/.config/restic-backup.conf
+CacheDirectory=restic
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+```
+
+Use the timer and the prune service from [[#Configure for Specific User]] with the changes in [[#Configuring for System Backups]].  Grouping by `host,paths` keeps the retention for each database separate, because each one has its own `--stdin-filename`.
+
+> [!note] `--no-role-passwords` leaves role passwords out of `pg-globals.sql`.  After restoring the roles, set each application role's password again, e.g. from the application's config file.
+
+> [!tip] One bucket can hold several repositories.  Give each host its own path, e.g. `RESTIC_REPOSITORY=s3:s3.us-west-2.amazonaws.com/your-backup-bucket/postgres`, so the database server and the application servers back up separately.
+
 #### Restore a Database
 
 ```bash

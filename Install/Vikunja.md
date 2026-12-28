@@ -252,6 +252,64 @@ The [MCP server](https://vikunja.io/help/mcp) is built into Vikunja (2.7.0 and l
 
 To revoke access, delete the token in Settings → MCP. A request without a valid token gets `401`.
 
+## Backups
+
+Vikunja needs two things backed up (see [What to backup](https://vikunja.io/docs/what-to-backup/)): the database and the files directory. Both are backed up daily at 02:00 by system-level restic, as described in [[Restic Backup Software]], into separate repositories in the same S3 bucket. Deleted tasks and projects stay in Vikunja's trash for 30 days; after that only a backup brings them back.
+
+| Host       | What                                                         | Repository          |
+| ---------- | ------------------------------------------------------------ | ------------------- |
+| `postgres` | The `vikunja` database and the roles, by `/usr/local/sbin/restic-pg-backup` (see [[Restic Backup Software#Back Up Every Database Automatically]]) | `<bucket>/postgres` |
+| `vikunja`  | `/etc/vikunja`, `/etc/systemd/system/vikunja.service.d` and `/var/lib/vikunja/files`, listed in `/root/.config/files-to-backup` | `<bucket>/vikunja`  |
+
+On each host, the services are `restic-backup.service` (daily) and `restic-prune.service` (monthly), with their timers. The restic settings, keys and password are in `/root/.config/restic-backup.conf`. Check the last run with `journalctl -u restic-backup -n 40 --no-pager`.
+
+The `config.yml` backup matters as much as the database: it holds `service.secret`, which signs login tokens, and the `vikunja` role's password.
+
+### Restoring
+
+Stop Vikunja first, on `vikunja`:
+
+```sh
+sudo systemctl stop vikunja
+```
+
+On `postgres`, as root (`sudo -i`), load the restic environment and get the dump:
+
+```bash
+set -a; . /root/.config/restic-backup.conf; set +a
+export RESTIC_CACHE_DIR=/var/cache/restic
+restic snapshots --tag vikunja
+restic dump latest /vikunja.sql --tag vikunja > /tmp/vikunja.sql
+chmod 644 /tmp/vikunja.sql
+```
+
+Use a snapshot ID in place of `latest` to restore an older one. Then recreate the database and load the dump as the superuser, since the dump creates the `pg_search` and `unaccent` extensions:
+
+```bash
+sudo -u postgres dropdb vikunja
+sudo -u postgres createdb -O vikunja vikunja
+sudo -u postgres psql -q -v ON_ERROR_STOP=1 -d vikunja -f /tmp/vikunja.sql
+rm /tmp/vikunja.sql
+```
+
+The dump includes the `ascii_folding` indexes from Step 6, so they need not be rebuilt. ParadeDB prints its V1 syntax warnings, as in Step 6.
+
+On a new PostgreSQL server the `vikunja` role does not exist yet. Do Step 2's `createuser` with the password from `config.yml` first, or restore the roles with `restic dump latest /pg-globals.sql --tag globals` and set the password with `ALTER ROLE vikunja PASSWORD '...'`, since the backup has no role passwords.
+
+To restore the files, on `vikunja`, as root, with the restic environment loaded as above:
+
+```bash
+restic snapshots
+restic restore latest --target / --include /var/lib/vikunja/files
+```
+
+Add `--include /etc/vikunja` to restore the config too. Restoring to `--target /tmp/restore` first lets you check what comes back. Then start Vikunja and check it:
+
+```sh
+sudo systemctl start vikunja
+cd /var/lib/vikunja && sudo -u vikunja vikunja doctor
+```
+
 ## Upgrading
 
 Download the new `.deb` and install it as in Step 3. The drop-in, the config and the data are kept. Then check Step 6.
